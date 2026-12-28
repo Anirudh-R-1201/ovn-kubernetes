@@ -563,6 +563,7 @@ type OVNKubernetesFeatureConfig struct {
 	EnableEgressIP bool `gcfg:"enable-egress-ip"`
 	// EgressIP node reachability total timeout in seconds
 	EgressIPReachabiltyTotalTimeout int  `gcfg:"egressip-reachability-total-timeout"`
+	EgressIPPodPinning              bool `gcfg:"egressip-pod-pinning"`
 	EnableEgressFirewall            bool `gcfg:"enable-egress-firewall"`
 	EnableEgressQoS                 bool `gcfg:"enable-egress-qos"`
 	EnableEgressService             bool `gcfg:"enable-egress-service"`
@@ -1311,6 +1312,13 @@ var OVNK8sFeatureFlags = []cli.Flag{
 		Usage:       "EgressIP node reachability total timeout in seconds",
 		Destination: &cliConfig.OVNKubernetesFeature.EgressIPReachabiltyTotalTimeout,
 		Value:       1,
+	},
+	&cli.BoolFlag{
+		Name: "egressip-pod-pinning",
+		Usage: "Experimental: send each EgressIP pod's traffic through one of its egress IPs, picked by " +
+			"rendezvous hashing, instead of ECMP over all of them, so adding or removing an egress IP moves only its pods.",
+		Destination: &cliConfig.OVNKubernetesFeature.EgressIPPodPinning,
+		Value:       OVNKubernetesFeature.EgressIPPodPinning,
 	},
 	&cli.BoolFlag{
 		Name:        "enable-egress-firewall",

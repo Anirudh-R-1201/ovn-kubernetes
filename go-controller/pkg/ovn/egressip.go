@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"reflect"
 	"slices"
@@ -1051,6 +1052,13 @@ func (e *EgressIPController) addPodEgressIPAssignments(ni util.NetInfo, name str
 	if !proceed && !e.isPodScheduledOnLocalNode(pod) {
 		return nil // nothing to do if none of the status nodes are local to this controller and the pod is also remote
 	}
+	var pinCandidates []egressipv1.EgressIPStatusItem
+	if egressIPPodPinningApplies(ni) {
+		// Pick among everything that serves the pod once this add is done,
+		// so a status already programmed can lose the pod to a new one.
+		all := slices.Collect(maps.Keys(podState.egressStatuses.statusMap))
+		pinCandidates = e.pinCandidates(append(all, remainingAssignments...))
+	}
 	for _, status := range remainingAssignments {
 		klog.V(2).Infof("Adding pod egress IP status: %v for EgressIP: %s and pod: %s/%s/%v", status, name, pod.Namespace, pod.Name, podIPNets)
 		nodesToLock := []string{status.Node, pod.Spec.NodeName}
@@ -1060,7 +1068,7 @@ func (e *EgressIPController) addPodEgressIPAssignments(ni util.NetInfo, name str
 		err = e.nodeState.DoWithLock(nodesToLock[0], func(_ string) error {
 			if status.Node == pod.Spec.NodeName {
 				// we are safe, no need to grab lock again
-				if err := e.addPodEgressIPAssignment(ni, name, status, mark, pod, podIPNets); err != nil {
+				if err := e.addPodEgressIPAssignment(ni, name, status, mark, pod, podIPNets, pinCandidates); err != nil {
 					return fmt.Errorf("unable to create egressip configuration for pod %s/%s/%v, err: %w", pod.Namespace, pod.Name, podIPNets, err)
 				}
 				podState.egressStatuses.statusMap[status] = ""
@@ -1068,7 +1076,7 @@ func (e *EgressIPController) addPodEgressIPAssignments(ni util.NetInfo, name str
 			}
 			return e.nodeState.DoWithLock(nodesToLock[1], func(_ string) error {
 				// we need to grab lock again for pod's node
-				if err := e.addPodEgressIPAssignment(ni, name, status, mark, pod, podIPNets); err != nil {
+				if err := e.addPodEgressIPAssignment(ni, name, status, mark, pod, podIPNets, pinCandidates); err != nil {
 					return fmt.Errorf("unable to create egressip configuration for pod %s/%s/%v, err: %w", pod.Namespace, pod.Name, podIPNets, err)
 				}
 				podState.egressStatuses.statusMap[status] = ""
@@ -1097,6 +1105,11 @@ func (e *EgressIPController) deleteEgressIPAssignments(name string, statusesToRe
 	podAssignments := e.podAssignment.GetKeys()
 
 	for _, statusToRemove := range statusesToRemove {
+		if config.OVNKubernetesFeature.EgressIPPodPinning {
+			if err := e.repinPodsBeforeStatusDelete(name, statusToRemove, statusesToRemove, podAssignments); err != nil {
+				return err
+			}
+		}
 		processedNetworks := make(map[string]struct{})
 
 		for _, podKey := range podAssignments {
@@ -1243,10 +1256,18 @@ func (e *EgressIPController) deletePodEgressIPAssignments(ni util.NetInfo, name 
 		// standby egressIP no longer matches this pod, update cache
 		podStatus.standbyEgressIPNames.Delete(name)
 	} else {
+		var remaining []egressipv1.EgressIPStatusItem
+		if egressIPPodPinningApplies(ni) {
+			remaining = e.remainingPinCandidates(podStatus.egressStatuses.statusMap, statusesToRemove)
+		}
 		for _, statusToRemove := range statusesToRemove {
 			if ok := podStatus.egressStatuses.contains(statusToRemove); !ok {
 				// we can continue here since this pod was not managed by this statusToRemove
 				continue
+			}
+			var pinTarget *egressipv1.EgressIPStatusItem
+			if target, ok := pinnedEgressStatus(podKey, remaining, utilnet.IsIPv6String(statusToRemove.EgressIP)); ok {
+				pinTarget = &target
 			}
 			klog.V(2).Infof("Deleting pod egress IP status: %v for EgressIP: %s and pod: %s/%s", statusToRemove, name, pod.Name, pod.Namespace)
 			nodesToLock := []string{statusToRemove.Node, pod.Spec.NodeName}
@@ -1256,14 +1277,14 @@ func (e *EgressIPController) deletePodEgressIPAssignments(ni util.NetInfo, name 
 			err := e.nodeState.DoWithLock(nodesToLock[0], func(_ string) error {
 				if statusToRemove.Node == pod.Spec.NodeName {
 					// we are safe, no need to grab lock again
-					if err := e.deletePodEgressIPAssignment(ni, name, statusToRemove, pod); err != nil {
+					if err := e.deletePodEgressIPAssignment(ni, name, statusToRemove, pod, pinTarget); err != nil {
 						return err
 					}
 					podStatus.egressStatuses.delete(statusToRemove)
 					return nil
 				}
 				return e.nodeState.DoWithLock(nodesToLock[1], func(_ string) error {
-					if err := e.deletePodEgressIPAssignment(ni, name, statusToRemove, pod); err != nil {
+					if err := e.deletePodEgressIPAssignment(ni, name, statusToRemove, pod, pinTarget); err != nil {
 						return err
 					}
 					podStatus.egressStatuses.delete(statusToRemove)
@@ -2811,8 +2832,9 @@ func (e *EgressIPController) addStandByEgressIPAssignment(ni util.NetInfo, podKe
 // (routing pod traffic to the egress node) and NAT objects on the egress node
 // (SNAT-ing to the egress IP).
 // This function should be called with lock on nodeState cache key status.Node and pod.Spec.NodeName
+// With pod pinning, the reroute points at status only if it wins among pinCandidates.
 func (e *EgressIPController) addPodEgressIPAssignment(ni util.NetInfo, egressIPName string, status egressipv1.EgressIPStatusItem, mark util.EgressIPMark,
-	pod *corev1.Pod, podIPs []*net.IPNet) (err error) {
+	pod *corev1.Pod, podIPs []*net.IPNet, pinCandidates []egressipv1.EgressIPStatusItem) (err error) {
 	if config.Metrics.EnableScaleMetrics {
 		start := time.Now()
 		defer func() {
@@ -2880,7 +2902,7 @@ func (e *EgressIPController) addPodEgressIPAssignment(ni util.NetInfo, egressIPN
 			// For CDNs, configure LRP with reroute action for remote pods on egress nodes to support redirect to local management port
 			// when the egress IP is assigned to a host secondary interface
 			routerName := ni.GetNetworkScopedClusterRouterName()
-			ops, err = e.createReroutePolicyOps(ni, ops, podIPs, status, policyOpsMark, egressIPName, nextHopIP, routerName, pod.Namespace, pod.Name)
+			ops, err = e.createReroutePolicyOps(ni, ops, podIPs, status, policyOpsMark, egressIPName, nextHopIP, routerName, pod.Namespace, pod.Name, false)
 			if err != nil {
 				return fmt.Errorf("unable to create logical router policy ops %v, err: %v", status, err)
 			}
@@ -2892,8 +2914,16 @@ func (e *EgressIPController) addPodEgressIPAssignment(ni util.NetInfo, egressIPN
 	// exec when node is local OR when pods are local or L2 UDN
 	// don't add a reroute policy if the egress node towards which we are adding this doesn't exist
 	if loadedEgressNode && loadedPodNode {
-		if isLocalPod || (isLocalEgressNode && ni.IsUserDefinedNetwork() && ni.TopologyType() == types.Layer2Topology) {
-			ops, err = e.createReroutePolicyOps(ni, ops, podIPs, status, policyOpsMark, egressIPName, nextHopIP, routerName, pod.Namespace, pod.Name)
+		if isLocalPod && egressIPPodPinningApplies(ni) {
+			pinned, ok := pinnedEgressStatus(getPodKey(pod), pinCandidates, utilnet.IsIPv6String(status.EgressIP))
+			if ok && pinned == status {
+				ops, err = e.createReroutePolicyOps(ni, ops, podIPs, status, policyOpsMark, egressIPName, nextHopIP, routerName, pod.Namespace, pod.Name, true)
+				if err != nil {
+					return fmt.Errorf("unable to create pinned logical router policy ops, err: %v", err)
+				}
+			}
+		} else if isLocalPod || (isLocalEgressNode && ni.IsUserDefinedNetwork() && ni.TopologyType() == types.Layer2Topology) {
+			ops, err = e.createReroutePolicyOps(ni, ops, podIPs, status, policyOpsMark, egressIPName, nextHopIP, routerName, pod.Namespace, pod.Name, false)
 			if err != nil {
 				return fmt.Errorf("unable to create logical router policy ops, err: %v", err)
 			}
@@ -2912,7 +2942,9 @@ func (e *EgressIPController) addPodEgressIPAssignment(ni util.NetInfo, egressIPN
 // deletePodEgressIPAssignment deletes the OVN programmed egress IP
 // configuration mentioned for addPodEgressIPAssignment.
 // This function should be called with lock on nodeState cache key status.Node and pod.Spec.NodeName
-func (e *EgressIPController) deletePodEgressIPAssignment(ni util.NetInfo, egressIPName string, status egressipv1.EgressIPStatusItem, pod *corev1.Pod) (err error) {
+// With pod pinning, pinTarget is where the pod's reroute moves if it points at status.
+func (e *EgressIPController) deletePodEgressIPAssignment(ni util.NetInfo, egressIPName string, status egressipv1.EgressIPStatusItem, pod *corev1.Pod,
+	pinTarget *egressipv1.EgressIPStatusItem) (err error) {
 	if config.Metrics.EnableScaleMetrics {
 		start := time.Now()
 		defer func() {
@@ -2960,8 +2992,15 @@ func (e *EgressIPController) deletePodEgressIPAssignment(ni util.NetInfo, egress
 	// Case 1 - node where pod is hosted is not known
 	// Case 2 - pod is on the local node
 	// Case 3 - the local node is the egress node and the pod is attached to layer 2.
-	if !loadedPodNode || isLocalPod || (isLocalEgressNode && ni.IsUserDefinedNetwork() &&
-		ni.TopologyType() == types.Layer2Topology) {
+	repinned := false
+	if isLocalPod && pinTarget != nil {
+		ops, repinned, err = e.repinReroutePolicyOps(ni, ops, status, *pinTarget, egressIPName, nextHopIP, routerName, pod)
+		if err != nil {
+			return err
+		}
+	}
+	if !repinned && (!loadedPodNode || isLocalPod || (isLocalEgressNode && ni.IsUserDefinedNetwork() &&
+		ni.TopologyType() == types.Layer2Topology)) {
 		ops, err = e.deleteReroutePolicyOps(ni, ops, status, egressIPName, nextHopIP, routerName, pod.Namespace, pod.Name)
 		if errors.Is(err, libovsdbclient.ErrNotFound) {
 			// if the gateway router join IP setup is already gone, then don't count it as error.
@@ -3255,8 +3294,10 @@ func (e *EgressIPController) getNextHop(ni util.NetInfo, egressNodeName, egressI
 // For EIP hosted on secondary host network, logical route policies redirect
 // pods to the appropriate management port or transit switch port.
 // This function should be called with lock on nodeState cache key status.Node
+// With pinned set, nextHopIP replaces the policy's next hops instead of being
+// added to them.
 func (e *EgressIPController) createReroutePolicyOps(ni util.NetInfo, ops []ovsdb.Operation, podIPNets []*net.IPNet, status egressipv1.EgressIPStatusItem,
-	mark, egressIPName, nextHopIP, routerName, podNamespace, podName string) ([]ovsdb.Operation, error) {
+	mark, egressIPName, nextHopIP, routerName, podNamespace, podName string, pinned bool) ([]ovsdb.Operation, error) {
 	isEgressIPv6 := utilnet.IsIPv6String(status.EgressIP)
 	ipFamily := getEIPIPFamily(isEgressIPv6)
 	options := make(map[string]string)
@@ -3278,7 +3319,11 @@ func (e *EgressIPController) createReroutePolicyOps(ni util.NetInfo, ops []ovsdb
 			ExternalIDs: dbIDs.GetExternalIDs(),
 			Options:     options,
 		}
-		ops, err = libovsdbops.CreateOrAddNextHopsToLogicalRouterPolicyWithPredicateOps(e.nbClient, ops, routerName, &lrp, p)
+		if pinned {
+			ops, err = libovsdbops.CreateOrUpdateLogicalRouterPolicyWithPredicateOps(e.nbClient, ops, routerName, &lrp, p)
+		} else {
+			ops, err = libovsdbops.CreateOrAddNextHopsToLogicalRouterPolicyWithPredicateOps(e.nbClient, ops, routerName, &lrp, p)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("error creating logical router policy %+v on router %s: %v", lrp, routerName, err)
 		}

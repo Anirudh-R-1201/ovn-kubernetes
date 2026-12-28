@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -14473,6 +14474,137 @@ var _ = ginkgo.Describe("OVN EgressIP Operations cluster default network", func(
 			gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		})
 
+	})
+
+	ginkgo.Context("with --egressip-pod-pinning", func() {
+		ginkgo.It("pins the pod to one egress IP and moves it only when that egress IP goes away", func() {
+			app.Action = func(*cli.Context) error {
+				config.OVNKubernetesFeature.EgressIPPodPinning = true
+
+				egressIPs := []string{"192.168.126.101", "192.168.126.102", "192.168.126.103"}
+				nodes := getIPv4Nodes([]nodeInfo{
+					{[]string{"192.168.126.12/24"}, "100.88.0.2/16"},
+					{[]string{"192.168.126.51/24"}, "100.88.0.3/16"},
+					{[]string{"192.168.126.61/24"}, "100.88.0.4/16"},
+				})
+				// The pod is on node1, the local zone: its own egress node is
+				// reached through the gateway router, the others through the
+				// transit switch.
+				nextHop := map[string]string{
+					node1Name: nodeLogicalRouterIPv4[0],
+					node2Name: "100.88.0.3",
+					node3Name: "100.88.0.4",
+				}
+				joinNetworks := map[string]string{
+					node1Name: nodeLogicalRouterIfAddrV4,
+					node2Name: node2LogicalRouterIfAddrV4,
+					node3Name: node3LogicalRouterIfAddrV4,
+				}
+				var nbData []libovsdbtest.TestData
+				nbData = append(nbData, &nbdb.LogicalRouter{Name: types.OVNClusterRouter, UUID: types.OVNClusterRouter + "-UUID"})
+				var statuses []egressipv1.EgressIPStatusItem
+				for i := range nodes {
+					node := &nodes[i]
+					node.Labels = map[string]string{"k8s.ovn.org/egress-assignable": ""}
+					node.Annotations[util.OvnNodeID] = fmt.Sprintf("%d", i+2)
+					gr := types.GWRouterPrefix + node.Name
+					joinPort := types.GWRouterToJoinSwitchPrefix + gr
+					nbData = append(nbData,
+						&nbdb.LogicalRouter{Name: gr, UUID: gr + "-UUID", Ports: []string{joinPort + "-UUID"}},
+						&nbdb.LogicalRouterPort{UUID: joinPort + "-UUID", Name: joinPort, Networks: []string{joinNetworks[node.Name]}},
+						&nbdb.LogicalSwitch{UUID: node.Name + "-UUID", Name: node.Name},
+					)
+					statuses = append(statuses, egressipv1.EgressIPStatusItem{Node: node.Name, EgressIP: egressIPs[i]})
+				}
+
+				egressPod := *ovntest.NewPodWithLabels(eipNamespace, podName, node1Name, podV4IP, egressPodLabel)
+				egressNamespace := ovntest.NewNamespace(eipNamespace)
+				eIP := egressipv1.EgressIP{
+					ObjectMeta: newEgressIPMeta(egressIPName),
+					Spec: egressipv1.EgressIPSpec{
+						EgressIPs:         egressIPs,
+						PodSelector:       metav1.LabelSelector{MatchLabels: egressPodLabel},
+						NamespaceSelector: metav1.LabelSelector{MatchLabels: map[string]string{"name": egressNamespace.Name}},
+					},
+					Status: egressipv1.EgressIPStatus{Items: statuses},
+				}
+				fakeOvn.startWithDBSetup(libovsdbtest.TestSetup{NBData: nbData},
+					&egressipv1.EgressIPList{Items: []egressipv1.EgressIP{eIP}},
+					&corev1.NodeList{Items: nodes},
+					&corev1.NamespaceList{Items: []corev1.Namespace{*egressNamespace}},
+					&corev1.PodList{Items: []corev1.Pod{egressPod}},
+				)
+				i, n, _ := net.ParseCIDR(podV4IP + "/23")
+				n.IP = i
+				fakeOvn.controller.logicalPortCache.add(&egressPod, "", types.DefaultNetworkName, types.DefaultNetworkName, "", nil, []*net.IPNet{n})
+				gomega.Expect(fakeOvn.controller.WatchEgressIPPods()).To(gomega.Succeed())
+				gomega.Expect(fakeOvn.controller.WatchEgressIPNamespaces()).To(gomega.Succeed())
+				gomega.Expect(fakeOvn.controller.WatchEgressNodes()).To(gomega.Succeed())
+				gomega.Expect(fakeOvn.controller.WatchEgressIP()).To(gomega.Succeed())
+
+				podReroute := func() (string, []string) {
+					lrps, err := libovsdbops.FindLogicalRouterPoliciesWithPredicate(fakeOvn.nbClient, func(p *nbdb.LogicalRouterPolicy) bool {
+						return p.Priority == types.EgressIPReroutePriority && p.Match == "ip4.src == "+podV4IP
+					})
+					gomega.Expect(err).NotTo(gomega.HaveOccurred())
+					if len(lrps) != 1 {
+						return "", nil
+					}
+					return lrps[0].UUID, lrps[0].Nexthops
+				}
+				podNextHops := func() []string {
+					_, nextHops := podReroute()
+					return nextHops
+				}
+				setStatuses := func(items []egressipv1.EgressIPStatusItem) {
+					latest, err := fakeOvn.fakeClient.EgressIPClient.K8sV1().EgressIPs().Get(context.TODO(), egressIPName, metav1.GetOptions{})
+					gomega.Expect(err).NotTo(gomega.HaveOccurred())
+					latest.Status.Items = items
+					_, err = fakeOvn.fakeClient.EgressIPClient.K8sV1().EgressIPs().Update(context.TODO(), latest, metav1.UpdateOptions{})
+					gomega.Expect(err).NotTo(gomega.HaveOccurred())
+				}
+				without := func(items []egressipv1.EgressIPStatusItem, drop egressipv1.EgressIPStatusItem) []egressipv1.EgressIPStatusItem {
+					return slices.DeleteFunc(slices.Clone(items), func(s egressipv1.EgressIPStatusItem) bool { return s == drop })
+				}
+
+				podKey := getPodKey(&egressPod)
+				winner, ok := pinnedEgressStatus(podKey, statuses, false)
+				gomega.Expect(ok).To(gomega.BeTrue())
+				ginkgo.By("pinning the pod to the rendezvous winner among all three egress IPs")
+				gomega.Eventually(podNextHops, inspectTimeout).Should(gomega.Equal([]string{nextHop[winner.Node]}))
+				pinnedUUID, _ := podReroute()
+
+				ginkgo.By("leaving the pod alone when an egress IP it is not pinned to goes away")
+				loser := statuses[0]
+				if loser == winner {
+					loser = statuses[1]
+				}
+				remaining := without(statuses, loser)
+				setStatuses(remaining)
+				gomega.Eventually(func() bool {
+					pas := getPodAssignmentState(&egressPod)
+					return pas != nil && !pas.egressStatuses.contains(loser)
+				}, inspectTimeout).Should(gomega.BeTrue())
+				uuid, nextHops := podReroute()
+				gomega.Expect(uuid).To(gomega.Equal(pinnedUUID))
+				gomega.Expect(nextHops).To(gomega.Equal([]string{nextHop[winner.Node]}))
+
+				ginkgo.By("repinning the same policy in place when the egress IP it is pinned to goes away")
+				remaining = without(remaining, winner)
+				setStatuses(remaining)
+				gomega.Eventually(podNextHops, inspectTimeout).Should(gomega.Equal([]string{nextHop[remaining[0].Node]}))
+				uuid, _ = podReroute()
+				gomega.Expect(uuid).To(gomega.Equal(pinnedUUID), "the policy must be updated, not deleted and recreated")
+
+				ginkgo.By("moving the pod back when its winner comes back")
+				setStatuses(append(remaining, winner))
+				gomega.Eventually(podNextHops, inspectTimeout).Should(gomega.Equal([]string{nextHop[winner.Node]}))
+				return nil
+			}
+
+			err := app.Run([]string{app.Name})
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		})
 	})
 
 	ginkgo.Context("Sync", func() {
